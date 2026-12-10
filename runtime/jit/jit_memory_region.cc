@@ -74,6 +74,23 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
   } else {
     // Bionic supports memfd_create, but the call may fail on older kernels.
     mem_fd = unique_fd(art::memfd_create("jit-cache", /* flags= */ 0));
+    bool ashmem_backed = false;
+#if defined(__BIONIC__)
+    // Reuse the zygote's ashmem-backed dual mapping on pre-memfd kernels.
+    // Falling back to an anonymous RX/RWX mapping breaks system_server's
+    // execmem restriction. Keep separate writable and executable mappings.
+    if (mem_fd.get() < 0 && errno == ENOSYS) {
+      int fd = -1;
+      PaletteStatus status = PaletteAshmemCreateRegion("jit-cache", capacity, &fd);
+      if (status != PaletteStatus::kOkay) {
+        CHECK_EQ(status, PaletteStatus::kCheckErrno);
+        *error_msg = std::string("Failed to create ashmem JIT cache: ") + strerror(errno);
+        return false;
+      }
+      mem_fd.reset(fd);
+      ashmem_backed = true;
+    }
+#endif
     if (mem_fd.get() < 0) {
       std::ostringstream oss;
       oss << "Failed to initialize dual view JIT. memfd_create() error: " << strerror(errno);
@@ -84,7 +101,7 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
         return false;
       }
       VLOG(jit) << oss.str();
-    } else if (ftruncate(mem_fd, capacity) != 0) {
+    } else if (!ashmem_backed && ftruncate(mem_fd, capacity) != 0) {
       std::ostringstream oss;
       oss << "Failed to initialize memory file: " << strerror(errno);
       *error_msg = oss.str();
